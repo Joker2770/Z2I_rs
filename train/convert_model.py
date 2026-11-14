@@ -168,8 +168,9 @@ def detect_input_channels(pkl_path):
 # ---------------------------------------------------------------- data reading
 
 def read_raw_features(file_path):
-    """Read (board, color, last_action) from a binary data file, skipping the prob section
-       returns None if the file is incomplete/corrupt
+    """Read board, MCTS policy, value, color, last action and rule from a game file.
+
+    Returns None if the file is incomplete or corrupt.
     """
     n = config['n']
     N2 = n * n
@@ -186,14 +187,17 @@ def read_raw_features(file_path):
                 print(f"skip incomplete data file {file_path}: "
                       f"step={step}, size={file_size}")
                 return None
+            rule = 0
             if file_size >= old_expected + 4:
-                binfile.seek(4, 1)  # skip rule field
+                rule = int.from_bytes(binfile.read(4), byteorder='little', signed=True)
             board = np.frombuffer(binfile.read(step * N2 * 4), dtype='<i4').reshape(step, n, n)
-            binfile.seek(step * N2 * 4, 1)  # skip prob
-            _ = binfile.read(step * 4)     # skip v
+            policy = np.frombuffer(
+                binfile.read(step * N2 * 4), dtype='<f4'
+            ).reshape(step, N2)
+            value = np.frombuffer(binfile.read(step * 4), dtype='<i4')
             color = np.frombuffer(binfile.read(step * 4), dtype='<i4')
             last_action = np.frombuffer(binfile.read(step * 4), dtype='<i4')
-        return board.astype(np.int8), color, last_action
+        return board.astype(np.int8), policy, value, color, last_action, rule
     except (ValueError, OSError) as error:
         print(f"skip corrupted data file {file_path}: {error}")
         return None
@@ -223,21 +227,58 @@ def collect_candidates(dirs):
     return [item[2] for item in candidates]
 
 
-def load_feature_data(dirs, window_files):
-    """Take the newest window_files files by the (mtime, id) double key and read all raw features"""
-    files = collect_candidates(dirs)[:window_files]
-    boards, colors, lasts = [], [], []
+def load_feature_data(dirs, window_files, expected_rule=None):
+    """Load and augment positions and MCTS targets from the newest matching files."""
+    from learner import read_data_rule
+
+    candidates = collect_candidates(dirs)
+    if expected_rule is not None:
+        candidates = [
+            file_path for file_path in candidates
+            if read_data_rule(file_path) == expected_rule
+        ]
+    files = candidates[:window_files]
+    boards, policies, values, colors, lasts = [], [], [], [], []
     for file_path in files:
         raw = read_raw_features(file_path)
         if raw is None:
             continue
-        board, color, last = raw
-        boards.append(board)
-        colors.append(color)
-        lasts.append(last)
+        file_boards, file_policies, file_values, file_colors, file_lasts, _ = raw
+        for board, policy, value, color, last in zip(
+            file_boards, file_policies, file_values, file_colors, file_lasts
+        ):
+            for rotation in range(1, 5):
+                for flip in (False, True):
+                    transformed_board = np.rot90(board, rotation)
+                    transformed_policy = np.rot90(policy.reshape(config['n'], config['n']),
+                                                  rotation)
+                    if flip:
+                        transformed_board = np.fliplr(transformed_board)
+                        transformed_policy = np.fliplr(transformed_policy)
+                    boards.append(np.ascontiguousarray(transformed_board))
+                    policies.append(np.ascontiguousarray(transformed_policy).reshape(-1))
+                    values.append(value)
+                    colors.append(color)
+                    if last < 0:
+                        lasts.append(last)
+                    else:
+                        marker = np.zeros((config['n'], config['n']), dtype=np.uint8)
+                        marker[last // config['n'], last % config['n']] = 1
+                        marker = np.rot90(marker, rotation)
+                        if flip:
+                            marker = np.fliplr(marker)
+                        lasts.append(int(np.argmax(marker)))
     if not boards:
         raise RuntimeError(f"no valid data files in {dirs}")
-    return (np.concatenate(boards), np.concatenate(colors), np.concatenate(lasts)), len(files)
+    return (
+        (
+            np.stack(boards),
+            np.stack(policies),
+            np.asarray(values, dtype=np.float32),
+        ),
+        np.asarray(colors, dtype=np.int32),
+        np.asarray(lasts, dtype=np.int32),
+    ), len(files)
 
 
 # ---------------------------------------------------------------- distillation
@@ -248,7 +289,7 @@ def state_of(wrapper, boards, colors, lasts, idx):
     return wrapper._data_convert(*zip(*feats))
 
 
-def evaluate_pair(a_net, b_net, wrapper_a, wrapper_b, boards, colors, lasts, batch=1024):
+def evaluate_pair(a_net, b_net, wrapper_a, wrapper_b, boards, colors, lasts, batch=128):
     """Report B's mean KL(p_A||p_B), |dv| and policy top-1 agreement relative to A"""
     n_data = len(boards)
     total_kl, total_dv, total_top1, cnt = 0.0, 0.0, 0, 0
@@ -310,6 +351,37 @@ def distill(wrapper_a, wrapper_b, boards, colors, lasts,
                   f"top1={top1:.4f}")
 
 
+def distill_from_replay(wrapper, boards, colors, lasts, policies, values,
+                             steps, batch_size, print_every=50):
+    """Fit the target to saved MCTS policy/value labels without rerunning the teacher."""
+    network = wrapper.neural_network
+    n_data = len(boards)
+    rng = np.random.default_rng(0)
+    device = torch.device('cuda' if wrapper.is_cuda_available else 'cpu')
+
+    for step in range(1, steps + 1):
+        network.train()
+        indices = rng.integers(0, n_data, size=batch_size)
+        states = state_of(wrapper, boards, colors, lasts, indices)
+        target_p = torch.as_tensor(policies[indices], dtype=torch.float32, device=device)
+        target_v = torch.as_tensor(values[indices], dtype=torch.float32, device=device).unsqueeze(1)
+
+        log_p, value = network(states)
+        policy_loss = -torch.mean(torch.sum(target_p * log_p, dim=1))
+        value_loss = torch.mean(torch.pow(value - target_v, 2))
+        loss = policy_loss + value_loss
+
+        wrapper.optim.zero_grad()
+        loss.backward()
+        wrapper.optim.step()
+
+        if step % print_every == 0 or step == steps:
+            print(
+                     f"replay distill {step}/{steps}: loss={float(loss.detach()):.4f} "
+                     f"(p={float(policy_loss.detach()):.4f}, v={float(value_loss.detach()):.4f})"
+            )
+
+
 # ---------------------------------------------------------------- self-test
 
 def self_test():
@@ -368,8 +440,10 @@ def self_test():
     print(f"narrow: output finite, v[0]={float(vb2[0][0]):.4f}")
 
     # scenario 3: 3 distill steps, loss descends and params get gradients
-    wrapper_src = NeuralNetWorkWrapper(config['lr'], config['l2'], 3, 64, n, action)
-    wrapper_dst = NeuralNetWorkWrapper(config['lr'], config['l2'], 5, 96, n, action)
+    wrapper_src = NeuralNetWorkWrapper(config['lr'], config['l2'], 3, 64, n, action,
+                                       architecture='cnn')
+    wrapper_dst = NeuralNetWorkWrapper(config['lr'], config['l2'], 5, 96, n, action,
+                                       architecture='cnn')
     map_model(wrapper_src.neural_network, wrapper_dst.neural_network)
     boards = np.random.randint(-1, 2, size=(64, n, n))
     colors = np.random.choice([1, -1], size=64)
@@ -382,7 +456,9 @@ def self_test():
 # ---------------------------------------------------------------- main
 
 def main():
-    parser = argparse.ArgumentParser(description="Resize model layers/channels and distill to preserve strength")
+    parser = argparse.ArgumentParser(
+        description="Convert a model checkpoint and distill its policy/value into a target network"
+    )
     parser.add_argument('--src', help='source model path prefix (e.g. build/weights/1204; .pkl must exist)')
     parser.add_argument('--dst', help='target model save path prefix (e.g. build/weights/1205)')
     parser.add_argument('--layers', type=int, default=config['num_layers'],
@@ -391,6 +467,9 @@ def main():
                         help=f"target channel count (default {config['num_channels']})")
     parser.add_argument('--steps', type=int, default=1500, help='distill mini-batch steps (0 = skip)')
     parser.add_argument('--batch', type=int, default=config['batch_size'], help='distill batch size')
+    parser.add_argument('--target-source', choices=('auto', 'teacher', 'replay'), default='auto',
+                        help='distill from source model outputs or saved MCTS labels (default: '
+                             'replay for Transformer, teacher for CNN)')
     parser.add_argument('--lr', type=float, default=config['lr'], help='distill learning rate')
     parser.add_argument('--replay-files', type=int, default=320,
                         help='distill data file count (newest by mtime,id; default 320 = 20 iterations)')
@@ -401,6 +480,9 @@ def main():
                         help='source model input channel count (default: auto-detect from the .pkl)')
     parser.add_argument('--dst-input-channels', type=int, default=None,
                         help=f"target model input channel count (default: config = {config['input_channel_size']})")
+    parser.add_argument('--target-architecture', choices=('cnn', 'transformer'),
+                        default=config.get('architecture', 'cnn'),
+                        help="target architecture; Transformer weights are initialized from scratch")
     parser.add_argument('--self-test', action='store_true', help='run only the structural mapping self-test, no disk access')
     args = parser.parse_args()
 
@@ -412,6 +494,14 @@ def main():
         parser.error('--src and --dst are required (or use --self-test)')
     if not path.exists(args.src + '.pkl'):
         sys.exit(f"source model not found: {args.src}.pkl")
+    if args.src == args.dst:
+        parser.error('--dst must differ from --src; the source checkpoint is never overwritten')
+    existing_outputs = [args.dst + suffix for suffix in ('.pkl', '.onnx', '.onnx.data')]
+    if any(path.exists(output) for output in existing_outputs):
+        parser.error(
+            f"refusing to overwrite an existing destination model: "
+            f"{', '.join(output for output in existing_outputs if path.exists(output))}"
+        )
 
     n, action = config['n'], config['action_size']
 
@@ -419,38 +509,71 @@ def main():
     # checkpoint can be hot-started into the current 4-channel architecture
     src_input_channels = args.src_input_channels or detect_input_channels(args.src)
     dst_input_channels = args.dst_input_channels or config['input_channel_size']
-    wrapper_a = NeuralNetWorkWrapper(config['lr'], config['l2'], config['num_layers'],
-                                     config['num_channels'], n, action,
-                                     src_input_channels)
+    wrapper_a = NeuralNetWorkWrapper(
+        config['lr'], config['l2'], config['num_layers'], config['num_channels'], n, action,
+        src_input_channels, architecture='cnn',
+    )
     wrapper_a.load_model(args.src)
 
     # target network B
-    wrapper_b = NeuralNetWorkWrapper(args.lr, config['l2'], args.layers, args.channels,
-                                     n, action, dst_input_channels)
+    wrapper_b = NeuralNetWorkWrapper(
+        args.lr, config['l2'], args.layers, args.channels, n, action, dst_input_channels,
+        architecture=args.target_architecture,
+    )
     wrapper_b.set_learning_rate(args.lr)
 
-    print(map_model(wrapper_a.neural_network, wrapper_b.neural_network))
-    print(f"target: {args.layers} layers x {args.channels} channels")
+    if args.target_architecture == 'cnn':
+        print(map_model(wrapper_a.neural_network, wrapper_b.neural_network))
+        print(f"target: {args.layers} residual layers x {args.channels} channels")
+    else:
+        print("target Transformer initialized from scratch")
+        print(
+            f"target: width {config['transformer_width']}, "
+            f"{config['transformer_layers']} attention layers, "
+            f"{config['transformer_heads']} heads"
+        )
 
     # distill data (replay window + optional archive)
     data_path = path.join(BUILD_DIR, 'data')
     dirs = [data_path, path.join(path.dirname(data_path), 'data_backup')]
     if args.include_archive:
         dirs.append(path.join(path.dirname(data_path), 'data_archive'))
-    (boards, colors, lasts), n_files = load_feature_data(dirs, args.replay_files)
-    print(f"distill data: {len(boards)} states from {n_files} files")
+    (feature_data, n_files) = load_feature_data(
+        dirs, args.replay_files, expected_rule=config.get('rule')
+    )
+    (boards, policies, values), colors, lasts = feature_data
+    print(
+        f"distill data: {len(boards)} augmented positions from {n_files} "
+        f"rule-{config.get('rule')} files"
+    )
 
+    eval_indices = np.linspace(0, len(boards) - 1, min(64, len(boards)), dtype=int)
+    eval_boards, eval_colors, eval_lasts = (
+        boards[eval_indices], colors[eval_indices], lasts[eval_indices]
+    )
     print("before distill:")
     kl, dv, top1 = evaluate_pair(wrapper_a.neural_network, wrapper_b.neural_network,
-                                 wrapper_a, wrapper_b, boards, colors, lasts)
+                                 wrapper_a, wrapper_b, eval_boards, eval_colors, eval_lasts,
+                                 batch=16)
     print(f"  KL={kl:.6f}, |dv|={dv:.6f}, top1={top1:.4f}")
 
+    target_source = args.target_source
+    if target_source == 'auto':
+        target_source = 'replay' if args.target_architecture == 'transformer' else 'teacher'
+    print(f"distillation targets: {target_source}")
     if args.steps > 0:
-        distill(wrapper_a, wrapper_b, boards, colors, lasts,
-                args.steps, args.batch, args.print_every)
+        if target_source == 'replay':
+            distill_from_replay(
+                wrapper_b, boards, colors, lasts, policies, values,
+                args.steps, args.batch, args.print_every,
+            )
+        else:
+            distill(wrapper_a, wrapper_b, boards, colors, lasts,
+                    args.steps, args.batch, args.print_every)
         print("after distill:")
         kl, dv, top1 = evaluate_pair(wrapper_a.neural_network, wrapper_b.neural_network,
-                                     wrapper_a, wrapper_b, boards, colors, lasts)
+                                     wrapper_a, wrapper_b, eval_boards, eval_colors, eval_lasts,
+                                     batch=16)
         print(f"  KL={kl:.6f}, |dv|={dv:.6f}, top1={top1:.4f}")
 
     wrapper_b.save_model(args.dst)

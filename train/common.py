@@ -14,6 +14,7 @@ config = {
     #'c_virtual_loss': 3,                        # virtual loss coeff
 
     # neural_network
+    'architecture': 'cnn',                     # 'cnn' (production default) or 'transformer'
     'train_use_gpu': True,                     # train neural network using cuda
     'lr': 0.001,                                # learning rate
     'lr_milestones': [200, 400, 800],           # generations at which lr is decayed in steps
@@ -21,9 +22,13 @@ config = {
     'l2': 0.0001,                               # L2
     'num_channels': 256,                        # convolution neural network channel size
     'num_layers' : 4,                           # residual layer number
+    'transformer_width': 64,                    # token width for the experimental hybrid model
+    'transformer_layers': 2,                    # self-attention blocks in the experimental model
+    'transformer_heads': 4,                      # attention heads; must divide transformer_width
+    'transformer_ff_multiplier': 4,              # feed-forward width multiplier
     'epochs': 5,                                # train epochs
     'batch_size': 512,                          # batch size
-    'input_channel_size':4,                            # board(cnn) input channel
+    'input_channel_size': 4,                    # board input channels shared by both models
 
     # train
     'num_iters': 10000,                         # train iterations

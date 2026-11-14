@@ -1,4 +1,5 @@
 import os
+import warnings
 import torch
 import torch.nn as nn
 from torch.optim import Adam
@@ -118,6 +119,130 @@ class NeuralNetWork(nn.Module):
         return p, v
 
 
+class TransformerBlock(nn.Module):
+    """Pre-norm transformer block over the board's flattened spatial positions."""
+
+    def __init__(self, width, heads, ff_multiplier):
+        super().__init__()
+        if width % heads != 0:
+            raise ValueError(f"transformer width {width} must be divisible by {heads} heads")
+        self.width = width
+        self.heads = heads
+        self.head_width = width // heads
+        self.attention_norm = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width)
+        self.attention_output = nn.Linear(width, width)
+        self.ffn_norm = nn.LayerNorm(width)
+        self.ffn = nn.Sequential(
+            nn.Linear(width, width * ff_multiplier),
+            nn.GELU(),
+            nn.Linear(width * ff_multiplier, width),
+        )
+
+    def forward(self, tokens):
+        batch, positions, _ = tokens.shape
+        normalized = self.attention_norm(tokens)
+        qkv = self.qkv(normalized).reshape(
+            batch, positions, 3, self.heads, self.head_width
+        ).permute(2, 0, 3, 1, 4)
+        query, key, value = qkv.unbind(0)
+        attention = torch.matmul(query, key.transpose(-2, -1)) * (self.head_width ** -0.5)
+        attention = torch.softmax(attention, dim=-1)
+        attended = torch.matmul(attention, value).transpose(1, 2).reshape(
+            batch, positions, self.width
+        )
+        tokens = tokens + self.attention_output(attended)
+        return tokens + self.ffn(self.ffn_norm(tokens))
+
+
+class TransformerNeuralNetwork(nn.Module):
+    """Experimental conv-stem transformer with the existing policy/value interface."""
+
+    def __init__(
+        self,
+        n,
+        action_size,
+        input_channel_size,
+        width,
+        layers,
+        heads,
+        ff_multiplier,
+    ):
+        super().__init__()
+        if width <= 0 or layers <= 0 or heads <= 0 or ff_multiplier <= 0:
+            raise ValueError("transformer dimensions and layer counts must be positive")
+        if width % heads != 0:
+            raise ValueError(f"transformer width {width} must be divisible by {heads} heads")
+        if action_size != n * n:
+            raise ValueError(f"action size {action_size} must equal board area {n * n}")
+
+        self.n = n
+        self.stem = nn.Conv2d(input_channel_size, width, kernel_size=3, padding=1)
+        self.row_embedding = nn.Parameter(torch.empty(n, width))
+        self.column_embedding = nn.Parameter(torch.empty(n, width))
+        nn.init.normal_(self.row_embedding, std=0.02)
+        nn.init.normal_(self.column_embedding, std=0.02)
+        self.blocks = nn.Sequential(
+            *(TransformerBlock(width, heads, ff_multiplier) for _ in range(layers))
+        )
+        self.final_norm = nn.LayerNorm(width)
+        self.policy_head = nn.Linear(width, 1)
+        self.value_color_inject = input_channel_size >= 4
+        value_width = width + int(self.value_color_inject)
+        self.value_head = nn.Sequential(
+            nn.Linear(value_width, width),
+            nn.GELU(),
+            nn.Linear(width, 1),
+            nn.Tanh(),
+        )
+
+    def forward(self, inputs):
+        features = self.stem(inputs)
+        tokens = features.flatten(2).transpose(1, 2)
+        position_embedding = (
+            self.row_embedding[:, None, :] + self.column_embedding[None, :, :]
+        ).reshape(1, self.n * self.n, -1)
+        tokens = self.final_norm(self.blocks(tokens + position_embedding))
+
+        policy_logits = self.policy_head(tokens).squeeze(-1)
+        log_policy = torch.log_softmax(policy_logits, dim=1)
+
+        pooled = tokens.mean(dim=1)
+        if self.value_color_inject:
+            color = inputs[:, 3, 0, 0].unsqueeze(1)
+            pooled = torch.cat((pooled, color), dim=1)
+        value = self.value_head(pooled)
+        return log_policy, value
+
+
+def build_network(
+    architecture,
+    num_layers,
+    num_channels,
+    n,
+    action_size,
+    input_channel_size,
+    transformer_width,
+    transformer_layers,
+    transformer_heads,
+    transformer_ff_multiplier,
+):
+    """Construct a network while keeping the legacy CNN as the default architecture."""
+    if architecture == 'cnn':
+        return NeuralNetWork(num_layers, num_channels, n, action_size, input_channel_size)
+    if architecture == 'transformer':
+        return TransformerNeuralNetwork(
+            n=n,
+            action_size=action_size,
+            input_channel_size=input_channel_size,
+            width=transformer_width,
+            layers=transformer_layers,
+            heads=transformer_heads,
+            ff_multiplier=transformer_ff_multiplier,
+        )
+    raise ValueError(f"unsupported neural-network architecture: {architecture!r}")
+
+
 class AlphaLoss(nn.Module):
     """AlphaZero loss: value MSE plus cross-entropy against the visit policy."""
 
@@ -145,14 +270,34 @@ class AlphaLoss(nn.Module):
 class NeuralNetWorkWrapper:
     """Own the model, optimizer, device selection, and data conversion."""
 
-    def __init__(self, lr, l2, num_layers, num_channels, n, action_size, input_channel_size=4):
+    def __init__(self, lr, l2, num_layers, num_channels, n, action_size, input_channel_size=4,
+                 architecture=None):
         """ init
         """
         self.lr = lr
         self.l2 = l2
         self.num_channels = num_channels
         self.n = n
+        self.action_size = action_size
         self.input_channel_size = input_channel_size
+        self.architecture = (
+            config.get('architecture', 'cnn') if architecture is None else architecture
+        )
+        self.model_config = {
+            'architecture': self.architecture,
+            'board_size': n,
+            'action_size': action_size,
+            'input_channel_size': input_channel_size,
+        }
+        if self.architecture == 'cnn':
+            self.model_config.update(num_layers=num_layers, num_channels=num_channels)
+        elif self.architecture == 'transformer':
+            self.model_config.update(
+                width=config.get('transformer_width', 64),
+                layers=config.get('transformer_layers', 2),
+                heads=config.get('transformer_heads', 4),
+                ff_multiplier=config.get('transformer_ff_multiplier', 4),
+            )
 
         if config['train_use_gpu']:
             self.is_cuda_available = torch.cuda.is_available()
@@ -165,8 +310,17 @@ class NeuralNetWorkWrapper:
         else:
             print("use CPU")
 
-        self.neural_network = NeuralNetWork(
-            num_layers, num_channels, n, action_size, input_channel_size
+        self.neural_network = build_network(
+            architecture=self.architecture,
+            num_layers=num_layers,
+            num_channels=num_channels,
+            n=n,
+            action_size=action_size,
+            input_channel_size=input_channel_size,
+            transformer_width=config.get('transformer_width', 64),
+            transformer_layers=config.get('transformer_layers', 2),
+            transformer_heads=config.get('transformer_heads', 4),
+            transformer_ff_multiplier=config.get('transformer_ff_multiplier', 4),
         )
         if self.is_cuda_available:
             self.neural_network.cuda()
@@ -322,6 +476,33 @@ class NeuralNetWorkWrapper:
             state = torch.load(filepath+'.pkl', weights_only=True)
         else:
             state = torch.load(filepath+'.pkl', map_location='cpu', weights_only=True)
+        saved_architecture = state.get('architecture', 'cnn')
+        if saved_architecture != self.architecture:
+            raise ValueError(
+                f"checkpoint architecture is {saved_architecture!r}, but the configured "
+                f"architecture is {self.architecture!r}; start a separate model lineage"
+            )
+        saved_model_config = state.get('model_config')
+        if saved_model_config is not None and not isinstance(saved_model_config, dict):
+            raise ValueError("checkpoint model_config must be a dictionary")
+        if saved_model_config is not None:
+            differing = sorted(
+                key for key in self.model_config
+                if saved_model_config.get(key) != self.model_config[key]
+            )
+            if differing:
+                raise ValueError(
+                    f"checkpoint model configuration differs for {', '.join(differing)}; "
+                    f"saved={saved_model_config}, configured={self.model_config}"
+                )
+        if self.architecture == 'transformer' and saved_model_config is None:
+            warnings.warn(
+                "Transformer checkpoint has no model_config metadata; verify the configured "
+                "width, layer count, attention heads, and feed-forward multiplier match its "
+                "original training settings. The next save will add this metadata.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.neural_network.load_state_dict(state['network'])
         self.optim.load_state_dict(state['optim'])
         if self.is_cuda_available:
@@ -340,7 +521,12 @@ class NeuralNetWorkWrapper:
             if os.path.exists(old_path):
                 os.remove(old_path)
 
-        state = {'network':self.neural_network.state_dict(), 'optim':self.optim.state_dict()}
+        state = {
+            'architecture': self.architecture,
+            'model_config': self.model_config,
+            'network': self.neural_network.state_dict(),
+            'optim': self.optim.state_dict(),
+        }
         torch.save(state, filepath+'.pkl')
 
 
@@ -359,6 +545,8 @@ class NeuralNetWorkWrapper:
             input_names=["board"],
             output_names=["P", "V"],
             dynamic_axes=dynamic_axes,
+            opset_version=17,
+            dynamo=False,
         )
 
         # restore the training device so that later reuse in the same process doesn't silently fall back to CPU

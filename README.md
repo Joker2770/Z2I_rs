@@ -111,6 +111,43 @@ model must be exported for the selected board size. The four channels are
 current player's stones, opponent's stones, last-move marker, and a constant
 side-to-move color plane (+1 Black / -1 White), respectively.
 
+### Experimental Transformer training
+
+The Python self-play trainer can train an experimental conv-stem Transformer while
+keeping the existing four-channel input and `P`/`V` ONNX interface. In
+`train/common.py`, set `architecture` to `'transformer'`; the default remains
+`'cnn'`. The initial Transformer is deliberately small (width 64, two attention
+blocks, four heads) and uses the existing 8-way board-symmetry augmentation.
+
+Treat Transformer weights as a separate lineage. Use a dedicated build directory
+inside the repository (so `train_loop.sh` can find `../train`), and keep its
+weights, self-play data, `current_and_best_weight.txt`, and Rust `train_and_eval`
+binary separate from the CNN run. Copy replay data into this directory rather
+than symlinking it: the learner moves consumed files between data folders.
+For a random seed, set `BUILD_DIR` to this directory, create its weights folder
+with `mkdir -p "$BUILD_DIR/weights"`, and run `python3 train/learner.py prepare`
+before self-play. CNN checkpoints and optimizer
+states cannot be resumed as Transformer checkpoints. To initialize a Transformer
+from an existing CNN, use
+`train/convert_model.py --target-architecture transformer`; by default it fits
+the new model to the rule-matched MCTS policy/value labels in the replay files
+(`--target-source teacher` instead fits the CNN's raw predictions). The converter
+refuses to overwrite existing destination files. For the converted seed, pass
+`--dst "$BUILD_DIR/weights/<numeric-id>"` with an unused numeric ID (such as
+`1206`), set that work directory's `current_and_best_weight.txt` to
+`<numeric-id> <numeric-id>`, and set `architecture` to `'transformer'` before
+running `train_loop.sh` with that directory as `WORK_DIR`. This makes learner
+load the seed at that ID, train it, and save the next numeric ID; the Rust
+evaluator uses the matching `.onnx` file. Keep the CNN lineage untouched and
+restore its Python architecture setting before resuming CNN training. The
+converter's structural weight-mapping mode remains CNN-only.
+The deprecated `ort_train` artifact pipeline also rejects Transformer mode rather
+than silently producing a training graph with frozen attention parameters.
+Before comparing playing strength, run
+`python3 -m unittest discover -s train -p 'test_*.py'` to validate model training
+and ONNX CPU export. Measure both fixed-simulation and fixed-time match results;
+attention may improve per-evaluation quality while reducing search throughput.
+
 ### Provider selection
 
 Provider initialization is currently controlled by Cargo features: CPU by default; with a CUDA build you can enable the CUDA provider in `src/ortcommon.rs`. For CPU-only hosts, simply use the build without `--features cuda`.

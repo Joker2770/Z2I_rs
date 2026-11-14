@@ -166,7 +166,8 @@ class Learner():
         self.epochs = config['epochs']
         self.nnet = NeuralNetWorkWrapper(config['lr'], config['l2'], config['num_layers'],
                                          config['num_channels'], config['n'],
-                                         self.action_size, config['input_channel_size'])
+                                         self.action_size, config['input_channel_size'],
+                                         architecture=config.get('architecture', 'cnn'))
 
     def learn(self, model_dir, model_id):
         """Train one model generation and archive its consumed self-play data."""

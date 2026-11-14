@@ -66,6 +66,14 @@ def export_base_model(
     if str(script_dir) not in sys.path:
         sys.path.insert(0, str(script_dir))
 
+    from common import config
+
+    if config.get("architecture", "cnn") != "cnn":
+        raise ValueError(
+            "the deprecated ort_train artifact pipeline only supports the CNN architecture; "
+            "use learner.py for Transformer model training"
+        )
+
     import torch  # noqa: F401  (imported lazily so stage 2 needs no torch)
 
     from neural_network import NeuralNetWork
@@ -298,6 +306,17 @@ def main() -> None:
     artifacts_parser.add_argument("--prefix", type=str, default="")
 
     args = parser.parse_args()
+
+    script_dir = Path(__file__).resolve().parent
+    if str(script_dir) not in sys.path:
+        sys.path.insert(0, str(script_dir))
+    from common import config
+
+    if config.get("architecture", "cnn") != "cnn":
+        parser.error(
+            "the deprecated ort_train artifact pipeline only supports CNN; "
+            "use learner.py for Transformer model training"
+        )
 
     if args.command == "export":
         export_base_model(
