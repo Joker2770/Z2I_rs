@@ -141,6 +141,10 @@ load the seed at that ID, train it, and save the next numeric ID; the Rust
 evaluator uses the matching `.onnx` file. Keep the CNN lineage untouched and
 restore its Python architecture setting before resuming CNN training. The
 converter's structural weight-mapping mode remains CNN-only.
+The distillation log prints `ENTROPY`, `TGT_ENTROPY` and `ACC` next to the losses, so the
+remaining policy error is readable: `p - TGT_ENTROPY` is the KL still left against the
+target, and an `ENTROPY` well above `TGT_ENTROPY` means the converted model is still
+flatter than its labels (more distillation steps, not fewer, are needed).
 The deprecated `ort_train` artifact pipeline also rejects Transformer mode rather
 than silently producing a training graph with frozen attention parameters.
 Before comparing playing strength, run

@@ -338,17 +338,25 @@ def distill(wrapper_a, wrapper_b, boards, colors, lasts,
         value_loss = torch.mean(torch.pow(vb - va, 2))
         loss = policy_loss + value_loss
 
+        log_this_step = step % print_every == 0 or step == steps
+        loss_value = float(loss.detach())
+        policy_loss_value = float(policy_loss.detach())
+        value_loss_value = float(value_loss.detach())
+        # reuse the learner's diagnostics so this log is directly comparable with the
+        # training log; read them before backward, which releases the saved buffers of
+        # non-leaf tensors
+        if log_this_step:
+            entropy, target_entropy, agreement = wrapper_b._batch_metrics(log_pb, pa)
+
         wrapper_b.optim.zero_grad()
         loss.backward()
         wrapper_b.optim.step()
 
-        if step % print_every == 0 or step == steps:
-            with torch.no_grad():
-                top1 = float((torch.argmax(log_pa, 1) == torch.argmax(log_pb, 1))
-                             .float().mean())
-            print(f"distill {step}/{steps}: loss={loss.item():.4f} "
-                  f"(p={policy_loss.item():.4f}, v={value_loss.item():.4f}), "
-                  f"top1={top1:.4f}")
+        if log_this_step:
+            print(f"distill {step}/{steps}: loss={loss_value:.4f} "
+                  f"(p={policy_loss_value:.4f}, v={value_loss_value:.4f}), "
+                  f"ENTROPY={entropy:.4f}, TGT_ENTROPY={target_entropy:.4f}, "
+                  f"ACC={agreement:.4f}")
 
 
 def distill_from_replay(wrapper, boards, colors, lasts, policies, values,
@@ -371,14 +379,25 @@ def distill_from_replay(wrapper, boards, colors, lasts, policies, values,
         value_loss = torch.mean(torch.pow(value - target_v, 2))
         loss = policy_loss + value_loss
 
+        log_this_step = step % print_every == 0 or step == steps
+        loss_value = float(loss.detach())
+        policy_loss_value = float(policy_loss.detach())
+        value_loss_value = float(value_loss.detach())
+        # TGT_ENTROPY is the floor of LOSS_P: (p - TGT_ENTROPY) is the KL that is still
+        # left, and the ENTROPY gap shows whether the target is sharper than the model
+        if log_this_step:
+            entropy, target_entropy, agreement = wrapper._batch_metrics(log_p, target_p)
+
         wrapper.optim.zero_grad()
         loss.backward()
         wrapper.optim.step()
 
-        if step % print_every == 0 or step == steps:
+        if log_this_step:
             print(
-                     f"replay distill {step}/{steps}: loss={float(loss.detach()):.4f} "
-                     f"(p={float(policy_loss.detach()):.4f}, v={float(value_loss.detach()):.4f})"
+                     f"replay distill {step}/{steps}: loss={loss_value:.4f} "
+                     f"(p={policy_loss_value:.4f}, v={value_loss_value:.4f}), "
+                     f"ENTROPY={entropy:.4f}, TGT_ENTROPY={target_entropy:.4f}, "
+                     f"ACC={agreement:.4f}"
             )
 
 
