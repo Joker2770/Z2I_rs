@@ -1262,6 +1262,7 @@ async fn main() {
                         // below the bar, so this deadlock has to be broken here: move best back
                         // to the newest checkpoint that still answers the probe.
                         roll_back_best(&weights_dir, best_weight).await;
+                        return;
                     }
                 }
             }
